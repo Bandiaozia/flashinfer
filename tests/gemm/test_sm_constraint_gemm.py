@@ -185,3 +185,36 @@ def print_max_diff_on_failure(target1, target2, out_dtype):
         max_diff_index = torch.unravel_index(max_diff_index, target1.shape)
     print(f"target1[max_diff_index]: {target1[max_diff_index]}")
     print(f"target2[max_diff_index]: {target2[max_diff_index]}")
+
+
+@pytest.mark.parametrize("use_persistent", [True, False])
+def test_sm_constraint_gemm_int64_pointer_offset(use_persistent):
+    """Regression test for >= 2^31 element offsets in gemm_kernel_persistent and gemm_kernel."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] < 8:
+        pytest.skip("Requires SM80+ for bfloat16 and 96 KiB shared memory tile config")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # M=262145, K=8192, N=64 in bfloat16 requires ~4.03 GiB
+    if free_bytes < 4.5 * (1024**3):
+        pytest.skip("Insufficient free GPU memory for >= 2^31 element offset test")
+
+    M, N, K = 262145, 64, 8192
+    a = torch.ones((M, K), device="cuda", dtype=torch.bfloat16)
+    # Distinct sentinel values before and at the 2^31 element boundary
+    a[-2].fill_(1.0)
+    a[-1].fill_(2.0)
+    b = torch.ones((K, N), device="cuda", dtype=torch.bfloat16)
+    c = torch.zeros((M, N), device="cuda", dtype=torch.bfloat16)
+
+    if use_persistent:
+        out = flashinfer.triton.sm_constraint_gemm.gemm_persistent(
+            a, b, c=c, alpha=1.0, beta=0.0
+        )
+    else:
+        out = flashinfer.triton.sm_constraint_gemm.gemm(a, b, c=c, alpha=1.0, beta=0.0)
+    torch.cuda.synchronize()
+    assert out.data_ptr() == c.data_ptr()
+    assert torch.allclose(out[-2], torch.full_like(out[-2], float(K)), atol=1.0)
+    assert torch.allclose(out[-1], torch.full_like(out[-1], float(2 * K)), atol=1.0)
+    del a, b, c, out
+    torch.cuda.empty_cache()

@@ -98,15 +98,14 @@ def gemm_kernel_persistent(
         offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
         offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
+        a_base_ptrs = a_ptr + offs_am[:, None].to(tl.int64) * stride_am
+        b_base_ptrs = b_ptr + offs_bn[None, :].to(tl.int64) * stride_bn
+
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         for ki in range(k_tiles):
-            offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-            a_ptrs = a_ptr + (
-                offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
-            )
-            b_ptrs = b_ptr + (
-                offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
-            )
+            offs_k = (ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)).to(tl.int64)
+            a_ptrs = a_base_ptrs + offs_k[None, :] * stride_ak
+            b_ptrs = b_base_ptrs + offs_k[:, None] * stride_bk
 
             a = tl.load(
                 a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0
@@ -122,7 +121,11 @@ def gemm_kernel_persistent(
         )
         offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-        c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+        c_ptrs = (
+            c_ptr
+            + offs_cm[:, None].to(tl.int64) * stride_cm
+            + offs_cn[None, :].to(tl.int64) * stride_cn
+        )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         # Keep the epilogue in FP32 to avoid overflow/underflow before scaling.
         c = tl.fma(accumulator, alpha, beta * tl.load(c_ptrs, mask=c_mask))
@@ -269,8 +272,14 @@ def gemm_kernel(
     offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
     offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    a_ptrs = a_ptr + (
+        offs_am[:, None].to(tl.int64) * stride_am
+        + offs_k[None, :].to(tl.int64) * stride_ak
+    )
+    b_ptrs = b_ptr + (
+        offs_k[:, None].to(tl.int64) * stride_bk
+        + offs_bn[None, :].to(tl.int64) * stride_bn
+    )
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -278,12 +287,16 @@ def gemm_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
         accumulator = tl.dot(a, b, accumulator)
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K * stride_bk
+        a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+        b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    c_ptrs = (
+        c_ptr
+        + offs_cm[:, None].to(tl.int64) * stride_cm
+        + offs_cn[None, :].to(tl.int64) * stride_cn
+    )
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     # Keep the epilogue in FP32 to avoid overflow/underflow before scaling.
     c = tl.fma(accumulator, alpha, beta * tl.load(c_ptrs, mask=c_mask))

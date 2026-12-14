@@ -84,3 +84,51 @@ def test_variable_length_merge_states(seq_len, num_heads, head_dim):
         assert v_merged[i].shape == v_merged_std.shape
         assert torch.allclose(v_merged[i], v_merged_std, atol=1e-2)
         assert torch.allclose(s_merged[i], s_merged_std, atol=1e-2)
+
+
+def test_merge_states_kernel_int64_pointer_offset():
+    """Regression test for >= 2^31 element offsets in merge_states_kernel."""
+    from flashinfer.triton.kernels.cascade import merge_states_kernel
+
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # seq_len=524289, num_index_sets=2, num_heads=16, head_dim=128 in fp16 + outputs requires ~6.15 GiB
+    if free_bytes < 6.4 * (1024**3):
+        pytest.skip("Insufficient free GPU memory for >= 2^31 element offset test")
+
+    seq_len, num_index_sets, num_heads, head_dim = 524289, 2, 16, 128
+    v = torch.ones(
+        (seq_len, num_index_sets, num_heads, head_dim),
+        device="cuda",
+        dtype=torch.float16,
+    )
+    s = torch.zeros(
+        (seq_len, num_index_sets, num_heads), device="cuda", dtype=torch.float32
+    )
+    # Distinct sentinel values before and at the 2^31 element boundary
+    v[-2].fill_(1.0)
+    s[-2].fill_(0.0)
+    v[-1].fill_(3.0)
+    s[-1].fill_(1.0)
+    v_merged = torch.empty(
+        (seq_len, num_heads, head_dim), device="cuda", dtype=torch.float16
+    )
+    s_merged = torch.empty((seq_len, num_heads), device="cuda", dtype=torch.float32)
+
+    merge_states_kernel[(seq_len,)](
+        v,
+        s,
+        v_merged,
+        s_merged,
+        num_index_sets,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+    torch.cuda.synchronize()
+    assert torch.allclose(v_merged[-2], torch.ones_like(v_merged[-2]), atol=1e-3)
+    assert torch.allclose(s_merged[-2], torch.ones_like(s_merged[-2]), atol=1e-3)
+    assert torch.allclose(v_merged[-1], torch.full_like(v_merged[-1], 3.0), atol=1e-3)
+    assert torch.allclose(s_merged[-1], torch.full_like(s_merged[-1], 2.0), atol=1e-3)
+    del v, s, v_merged, s_merged
+    torch.cuda.empty_cache()
